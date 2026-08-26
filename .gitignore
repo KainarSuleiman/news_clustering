@@ -1,0 +1,18 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+env/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# кэш скачанных моделей sentence-transformers/HF (не должен попадать в репо)
+.cache/
+models/
+*.bin
+*.safetensors
+
+.DS_Store
+.idea/
+.vscode/
