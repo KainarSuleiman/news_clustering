@@ -25,7 +25,7 @@ import numpy as np
 
 from src.clustering import ClusteringThresholds, OnlineEventClusterer
 from src.encoder import Encoder
-from src.metrics import LatencyTracker, compute_metrics
+from src.metrics import LatencyTracker, compute_metrics, silhouette
 
 
 class TfidfFallbackEncoder:
@@ -124,9 +124,11 @@ def main() -> None:
         )
 
     metrics = compute_metrics(true_labels, pred_labels)
+    sil = silhouette(embeddings, pred_labels)
     print("\n=== Метрики ===")
     print(f"Pairwise  P/R/F1 : {metrics.pairwise_precision:.3f} / {metrics.pairwise_recall:.3f} / {metrics.pairwise_f1:.3f}")
     print(f"B-cubed   P/R/F1 : {metrics.bcubed_precision:.3f} / {metrics.bcubed_recall:.3f} / {metrics.bcubed_f1:.3f}")
+    print(f"Silhouette score  : {'n/a (нужно 2..n-1 кластеров)' if sil is None else f'{sil:.3f}'}")
     print(f"Истинных кластеров: {metrics.n_true_clusters}, предсказанных: {metrics.n_pred_clusters}")
     print(f"Latency avg/p95 (мс/новость): {latency.avg_ms:.2f} / {latency.p95_ms:.2f}")
 

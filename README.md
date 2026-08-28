@@ -83,14 +83,16 @@ news_clustering/
 │   ├── encoder.py       # обёртка над sentence-transformers
 │   ├── entities.py      # лёгкое извлечение сущностей (без тяжёлого NER)
 │   ├── clustering.py    # OnlineEventClusterer — ядро алгоритма + таймлайн + дедуп
-│   ├── metrics.py        # pairwise P/R/F1, B-cubed F1, latency
+│   ├── metrics.py        # pairwise P/R/F1, B-cubed F1, silhouette, latency
 │   └── service.py       # FastAPI-приложение
 ├── tests/
 │   ├── test_clustering.py     # юнит-тесты ядра (склейка, разделение событий, дедуп, таймлайн)
 │   └── test_service_smoke.py  # smoke-тест FastAPI
 ├── data/
 │   └── sample_news.json # мультиисточниковый пример с разметкой event_id
+├── eda.py                # разведочный анализ сырых данных + графики
 ├── evaluate.py           # прогон на размеченных данных + метрики + динамика событий
+├── visualize_results.py  # графики по результатам кластеризации (PCA, similarity, silhouette)
 ├── threshold_search.py   # grid search порогов по B-cubed F1
 └── requirements.txt
 ```
@@ -112,7 +114,12 @@ news_clustering/
 
 ## 6. Метрики и валидация
 
-- **pairwise precision/recall/F1** и **B-cubed F1** — `src/metrics.py`.
+- **pairwise precision/recall/F1** и **B-cubed F1** (внешние метрики, требуют
+  истинной разметки) — `src/metrics.py`.
+- **Silhouette score** (внутренняя метрика, разметка не нужна — оценивает
+  компактность/разделённость кластеров по самим эмбеддингам, cosine-метрика)
+  — там же, `silhouette()`; выводится в `evaluate.py` и на графике
+  `visualize_results.py` (per-sample silhouette по кластерам).
 - **latency** — трекается в `evaluate.py` (avg/p95 на новость) и в ответе
   сервиса (`latency_ms_per_item_avg`).
 - **Подбор порога** — `threshold_search.py` делает grid search по
@@ -126,13 +133,27 @@ news_clustering/
   (пожар в Спокане, шторм на Гавайях) для проверки, что похожие по теме,
   но разные события не склеиваются.
 
-## 7. Как запустить
+## 7. EDA и визуализация результатов
+
+- **`eda.py`** — разведочный анализ сырых данных: распределение по
+  источникам и событиям, длина заголовков/текстов, временной разброс
+  публикаций, проверка на пропуски/дубликаты. Графики (`eda_outputs/`):
+  распределение по источникам, таймлайн публикаций по событиям, гистограмма
+  длины текста.
+- **`visualize_results.py`** — описательные графики по результатам
+  кластеризации (`results_outputs/`): 2D PCA-проекция эмбеддингов
+  (истинные vs предсказанные кластеры), тепловая карта попарных cosine
+  similarity, silhouette-график по кластерам.
+
+## 8. Как запустить
 
 ```bash
 pip install -r requirements.txt
 
 PYTHONPATH=. pytest tests/                      # юнит- и smoke-тесты
-PYTHONPATH=. python evaluate.py                 # метрики, разбор кластеров, динамика событий
+python eda.py                                   # EDA по сырым данным + графики
+PYTHONPATH=. python evaluate.py                 # метрики (включая silhouette), разбор кластеров, динамика событий
+PYTHONPATH=. python visualize_results.py        # графики по результатам кластеризации
 PYTHONPATH=. python threshold_search.py         # подбор порога по B-cubed F1
 uvicorn src.service:app --reload                # сервис на localhost:8000
 ```
@@ -145,7 +166,7 @@ curl -X POST localhost:8000/cluster/batch \
   -d @data/sample_news.json   # см. схему NewsBatch в src/schemas.py
 ```
 
-## 8. Возможные улучшения
+## 9. Возможные улучшения
 
 - Дообучить bi-encoder на парах "одно событие / разные события" (contrastive/triplet loss) — уменьшит false merge по теме.
 - Cross-encoder-переоценка только для пар в "серой зоне" score (medium) — дорого редко, а не всегда.

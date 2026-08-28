@@ -8,6 +8,12 @@ B-cubed F1 — усредняет по каждой новости precision/rec
 "своего" предсказанного/истинного кластера; менее чувствительна к
 дисбалансу размеров кластеров, чем чистый pairwise — общепринятая метрика
 именно для event/entity clustering.
+
+Silhouette score — единственная метрика здесь, которая НЕ требует истинной
+разметки (внутренняя мера качества кластеризации по самим эмбеддингам):
+показывает, насколько компактны и разделены кластеры сами по себе.
+Полезна и когда разметки нет вообще, и как доп. проверка вместе с
+pairwise/B-cubed на размеченных данных.
 """
 from __future__ import annotations
 
@@ -86,6 +92,25 @@ def compute_metrics(true_labels: list[str], pred_labels: list[str]) -> Clusterin
         n_true_clusters=len(Counter(true_labels)),
         n_pred_clusters=len(Counter(pred_labels)),
     )
+
+
+def silhouette(embeddings, pred_labels: list[str]) -> float | None:
+    """Silhouette score (внутренняя метрика, не требует истинной разметки) —
+    насколько каждая новость ближе к своему кластеру, чем к соседнему.
+    Диапазон [-1, 1], чем выше — тем более "плотные" и разделённые кластеры
+    по метрике cosine (в нашем случае эмбеддинги L2-нормализованы, так что
+    евклидово расстояние монотонно связано с cosine similarity).
+
+    Возвращает None, если метрику посчитать нельзя (нужно 2 <= число
+    кластеров <= n-1 — то есть не 1 сплошной кластер и не все синглтоны).
+    """
+    from sklearn.metrics import silhouette_score
+
+    n = len(pred_labels)
+    n_clusters = len(set(pred_labels))
+    if n_clusters < 2 or n_clusters > n - 1:
+        return None
+    return float(silhouette_score(embeddings, pred_labels, metric="cosine"))
 
 
 class LatencyTracker:
