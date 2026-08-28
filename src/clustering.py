@@ -302,9 +302,23 @@ class OnlineEventClusterer:
             touched_event_id = best_cluster.event_id
             score = best_sim
         else:
-            touched_event_id, score = self._create_cluster(
+            touched_event_id = self._create_cluster(
                 embedding, news_id, source, headline, news_entities, published_at
             )
+            # ПРАВКА #4: раньше здесь возвращался жёстко зашитый score=1.0
+            # для ЛЮБОГО нового кластера — это стирало реальный сигнал
+            # "насколько это было близко к слиянию" и вводило в заблуждение
+            # (в evaluate.py одиночное событие показывало score=1.000 (high),
+            # как будто это уверенно подтверждённое совпадение, хотя на
+            # самом деле оно ни с чем не совпало). Теперь честно возвращаем
+            # реальную похожесть на ближайший активный кластер на момент
+            # решения — тогда score_bucket корректно покажет "low"/"medium"
+            # вместо искусственного "high". Если конкурентов не было вовсе
+            # (best_cluster is None — это самая первая новость в принципе
+            # или все кластеры "затихли" вне time_window) — score=0.0:
+            # сравнивать было не с чем, и это честнее, чем изображать
+            # уверенность в несуществовавшем совпадении.
+            score = max(0.0, best_sim) if best_cluster is not None else 0.0
 
         # ПРАВКА #3: пост-обработка — даём себе шанс исправить структуру
         # кластеров, а не только принимать текущее решение необратимо.
@@ -394,15 +408,15 @@ class OnlineEventClusterer:
         headline: str,
         entities: set[str],
         published_at: datetime,
-    ) -> tuple[str, float]:
+    ) -> str:
         event_id = f"evt_{uuid.uuid4().hex[:10]}"
         cluster = _Cluster(event_id=event_id, centroid=embedding.copy(), size=0)
         cluster.update(embedding, news_id, source, headline, entities, published_at)
         self._clusters[event_id] = cluster
-        # score для новой новости = уверенность, что это НОВОЕ событие;
-        # для единообразия возвращаем 1.0 (сама с собой), а в API это будет
-        # первая новость кластера, что и так видно по representative_headline
-        return event_id, 1.0
+        # ПРАВКА #4: score для новой новости больше не выдумывается здесь —
+        # он решается в месте вызова (add()/_try_split_cluster), где известна
+        # реальная похожесть на ближайший активный кластер (или её отсутствие).
+        return event_id
 
     def _bucket(self, score: float) -> str:
         t = self.thresholds
@@ -421,6 +435,23 @@ class OnlineEventClusterer:
         хватало в чисто greedy-версии: там кластеры, once created, никогда
         больше не пересматривались.
 
+        ВАЖНО: одной похожести центроидов НЕДОСТАТОЧНО для решения о слиянии
+        ЦЕЛЫХ кластеров, даже если сходство очень высокое. Центроид — это
+        усреднённое направление, и два кластера могут иметь близкие центроиды
+        просто потому, что это один и тот же ЖАНР новости (например, "пожар
+        → эвакуация → десятки тысяч жителей"), а не потому, что это одно и
+        то же РЕАЛЬНОЕ событие — см. в тестовых данных spokane_fires и
+        hawk_fire_reno: два разных пожара в разных городах, но с почти
+        идентичной структурой заголовка. Поэтому здесь применяется та же
+        логика, что и в _should_merge для отдельной новости: центроидное
+        сходство — необходимое, но не достаточное условие; дополнительно
+        требуется пересечение по конкретным именованным сущностям
+        (топоним/название/организация), подтверждающее, что это один и тот
+        же реальный референт, а не просто похожий шаблон истории. Проверка
+        пропускается, только если ни у одного из кластеров вообще не нашлось
+        извлекаемых сущностей (тогда сравнивать нечем, и полагаемся на то,
+        что merge_threshold и так строже t_high).
+
         Делает не более одного слияния за вызов (с наиболее похожим другим
         кластером) — без транзитивного замыкания по цепочке; при устойчивом
         дрейфе центроидов последующие вызовы add() доведут слияние само.
@@ -437,6 +468,14 @@ class OnlineEventClusterer:
             return cluster.event_id
 
         other = others[idx]
+
+        # Похожесть центроидов пройдена — но это только необходимое условие.
+        # Требуем ещё пересечения по сущностям, если оно вообще измеримо.
+        if cluster.entities and other.entities:
+            overlap = entity_overlap_ratio(cluster.entities, other.entities)
+            if overlap < self.thresholds.min_entity_overlap:
+                return cluster.event_id
+
         # каноническим оставляем event_id более раннего события — стабильнее
         # для внешних потребителей, которые могли его уже где-то запомнить
         if (
@@ -490,7 +529,7 @@ class OnlineEventClusterer:
             best_other.update(embedding, news_id, source, headline, entities, published_at)
             new_home = best_other.event_id
         else:
-            new_home, _ = self._create_cluster(
+            new_home = self._create_cluster(
                 embedding, news_id, source, headline, entities, published_at
             )
 
