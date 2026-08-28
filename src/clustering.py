@@ -6,7 +6,11 @@
     которые давно "затихли" — экономит время и снижает ложные склейки
     несвязанных по времени похожих тем);
   - лёгкой проверкой пересечения сущностей в "серой зоне" score, чтобы
-    не склеивать разные события на одну тему (см. src/entities.py).
+    не склеивать разные события на одну тему (см. src/entities.py);
+  - пост-обработкой после каждой новости: проверкой объединения с другим
+    активным кластером и "выселением" участника, переставшего быть похожим
+    на актуальный центроид (см. ПРАВКА #3 ниже) — чистый greedy leader-
+    follower такого не делает и один раз принятое решение уже не пересматривает.
 
 Требует только эмбеддинг новости на входе (add()), поэтому не зависит от
 конкретного энкодера — encoder.py и clustering.py можно тестировать
@@ -14,7 +18,6 @@
 """
 from __future__ import annotations
 
-import itertools
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -27,22 +30,34 @@ from .entities import entity_overlap_ratio, extract_entities
 @dataclass
 class _Cluster:
     event_id: str
-    centroid: np.ndarray  # текущий (нормализованный) центроид
+    centroid: np.ndarray  # текущий (нормализованный) центроид — ПРОИЗВОДНАЯ от _sum, см. update()
     size: int = 0
     news_ids: list[str] = field(default_factory=list)
     sources: set[str] = field(default_factory=set)
     entities: set[str] = field(default_factory=set)
     first_seen: datetime | None = None
     last_seen: datetime | None = None
-    # заголовок ближе всего к центроиду на данный момент — репрезентативный
+    # заголовок, ближе всего к АКТУАЛЬНОМУ центроиду — пересчитывается
+    # целиком при каждом update()/remove_member(), см. ПРАВКА #2
     representative_headline: str = ""
     _rep_sim: float = -1.0
     # для динамики события: хронология (published_at, source, news_id, headline)
     history: list[tuple[datetime, str, str, str]] = field(default_factory=list)
     # эмбеддинги отдельных новостей (не только центроид) — нужны для честной
-    # проверки на дубли: похожесть на центроид ≠ похожесть на конкретную
-    # уже виденную новость (особенно после многих апдейтов центроид "размывается")
+    # проверки на дубли и для пересчёта representative_headline/центроида
+    # при "выселении" участника (remove_member)
     _member_embeddings: list[np.ndarray] = field(default_factory=list)
+    # сущности каждой отдельной новости — нужны, чтобы корректно пересчитать
+    # self.entities при remove_member (self.entities — это union, из одного
+    # только union нельзя "вычесть" вклад конкретного элемента)
+    _member_entities: list[set[str]] = field(default_factory=list)
+    # ПРАВКА #1: сырая (ненормализованная) сумма эмбеддингов участников.
+    # Это и есть источник истины для центроида. centroid = normalize(_sum)
+    # вычисляется заново при каждом изменении состава, а не накапливается
+    # через повторную нормализацию самого centroid (в этом была ошибка).
+    _sum: np.ndarray | None = None
+
+    # -- обновление состава ------------------------------------------------
 
     def update(
         self,
@@ -52,30 +67,116 @@ class _Cluster:
         headline: str,
         entities: set[str],
         published_at: datetime,
-        sim_to_old_centroid: float,
     ) -> None:
-        # инкрементальное среднее эмбеддингов + ре-нормализация (косинус)
-        self.centroid = (self.centroid * self.size + embedding) / (self.size + 1)
-        norm = np.linalg.norm(self.centroid)
-        if norm > 0:
-            self.centroid = self.centroid / norm
+        """Добавляет новость в кластер. embedding уже L2-нормализован
+        (это гарантирует вызывающий код в OnlineEventClusterer.add())."""
+        self._member_embeddings.append(embedding)
+        self._member_entities.append(entities)
+
+        # ПРАВКА #1: копим СЫРУЮ сумму, а не перенормированное на каждом шаге
+        # среднее. centroid = normalize(_sum) — тогда после N обновлений
+        # _sum действительно равен сумме N эмбеддингов, как и должно быть,
+        # без накопления ошибки от повторных нормализаций.
+        self._sum = embedding.copy() if self._sum is None else self._sum + embedding
+        norm = np.linalg.norm(self._sum)
+        self.centroid = self._sum / norm if norm > 0 else self._sum.copy()
 
         self.size += 1
         self.news_ids.append(news_id)
         self.sources.add(source)
         self.entities |= entities
         self.history.append((published_at, source, news_id, headline))
-        self._member_embeddings.append(embedding)
 
         if self.first_seen is None or published_at < self.first_seen:
             self.first_seen = published_at
         if self.last_seen is None or published_at > self.last_seen:
             self.last_seen = published_at
 
-        # первая новость в кластере — всегда репрезентативна по умолчанию
-        if sim_to_old_centroid > self._rep_sim or self.size == 1:
-            self._rep_sim = sim_to_old_centroid
-            self.representative_headline = headline
+        self._refresh_representative()
+
+    def remove_member(self, idx: int) -> tuple[str, np.ndarray, set[str], tuple]:
+        """"Выселяет" участника с индексом idx (используется механизмом
+        разделения ошибочно склеенного кластера, см. ПРАВКА #3 в
+        OnlineEventClusterer._try_split_cluster). Пересчитывает всё
+        агрегированное состояние (centroid, entities, sources, first/last_seen,
+        representative_headline) с нуля по оставшимся участникам — то есть
+        честно, а не "вычитанием", которое для множеств/минимумов/максимумов
+        некорректно в общем случае.
+
+        Возвращает (news_id, embedding, entities, history_row) удалённого
+        участника — чтобы вызывающий код мог попробовать пристроить его
+        в другой кластер или завести для него новый.
+        """
+        news_id = self.news_ids.pop(idx)
+        embedding = self._member_embeddings.pop(idx)
+        entities = self._member_entities.pop(idx)
+        history_row = self.history.pop(idx)
+
+        self.size -= 1
+
+        if self._member_embeddings:
+            self._sum = np.sum(self._member_embeddings, axis=0)
+            norm = np.linalg.norm(self._sum)
+            self.centroid = self._sum / norm if norm > 0 else self._sum.copy()
+        else:
+            self._sum = None
+            self.centroid = np.zeros_like(embedding)
+
+        self.sources = {h[1] for h in self.history}
+        self.entities = set().union(*self._member_entities) if self._member_entities else set()
+        self.first_seen = min((h[0] for h in self.history), default=None)
+        self.last_seen = max((h[0] for h in self.history), default=None)
+
+        self._refresh_representative()
+        return news_id, embedding, entities, history_row
+
+    def merge_from(self, other: "_Cluster") -> None:
+        """Вливает другой кластер в этот (используется при объединении двух
+        ранее созданных активных кластеров, см. ПРАВКА #3 в
+        OnlineEventClusterer._try_merge_cluster). `other` после вызова не
+        модифицируется — его состояние просто копируется сюда."""
+        if other._sum is not None:
+            self._sum = other._sum.copy() if self._sum is None else self._sum + other._sum
+            norm = np.linalg.norm(self._sum)
+            self.centroid = self._sum / norm if norm > 0 else self._sum.copy()
+
+        self.size += other.size
+        self.news_ids.extend(other.news_ids)
+        self.sources |= other.sources
+        self.entities |= other.entities
+        self.history.extend(other.history)
+        self._member_embeddings.extend(other._member_embeddings)
+        self._member_entities.extend(other._member_entities)
+
+        if other.first_seen is not None and (self.first_seen is None or other.first_seen < self.first_seen):
+            self.first_seen = other.first_seen
+        if other.last_seen is not None and (self.last_seen is None or other.last_seen > self.last_seen):
+            self.last_seen = other.last_seen
+
+        self._refresh_representative()
+
+    # -- внутреннее ---------------------------------------------------------
+
+    def _refresh_representative(self) -> None:
+        """ПРАВКА #2: заново находит участника, максимально похожего на
+        ТЕКУЩИЙ (актуальный) центроид, среди ВСЕХ участников кластера —
+        а не полагается на сходство, посчитанное когда-то в момент вставки
+        относительно уже устаревшего центроида."""
+        if not self._member_embeddings:
+            self.representative_headline = ""
+            self._rep_sim = -1.0
+            return
+        sims = [float(np.dot(self.centroid, e)) for e in self._member_embeddings]
+        best_idx = int(np.argmax(sims))
+        self.representative_headline = self.history[best_idx][3]
+        self._rep_sim = sims[best_idx]
+
+    def member_similarities(self) -> np.ndarray:
+        """Похожесть каждого участника на текущий центроид — используется
+        для поиска "выселяемого" участника в _try_split_cluster."""
+        if not self._member_embeddings:
+            return np.array([])
+        return np.array([float(np.dot(self.centroid, e)) for e in self._member_embeddings])
 
     def max_member_similarity(self, embedding: np.ndarray) -> tuple[float, str | None]:
         """Максимальная косинусная близость к КОНКРЕТНОЙ уже виденной новости
@@ -110,22 +211,49 @@ class ClusteringThresholds:
     """Пороги подбираются на валидации (см. evaluate.py/threshold_search.py)
     максимизацией B-cubed F1."""
 
-    t_low: float = 0.55   # ниже — гарантированно новый кластер
+    t_low: float = 0.55   # ниже — гарантированно новый кластер / признак того,
+                           # что участник кластеру больше не подходит (сплит)
     t_high: float = 0.78  # выше — склеиваем без доп. проверок
     time_window: timedelta = timedelta(days=5)
     min_entity_overlap: float = 0.15  # порог для "серой зоны" (t_low..t_high)
     dup_threshold: float = 0.97  # порог похожести на КОНКРЕТНУЮ новость -> дубль/републикация
+    # ПРАВКА #3: порог для слияния ДВУХ УЖЕ СУЩЕСТВУЮЩИХ активных кластеров.
+    # Выше t_high намеренно: объединение двух целых кластеров — более
+    # тяжёлое по последствиям и труднее обратимое действие, чем решение по
+    # одной новости, поэтому требуем больше уверенности.
+    merge_threshold: float = 0.83
 
 
 class OnlineEventClusterer:
     """Хранит активные кластеры и присваивает новостям event_id по мере
     поступления. Предполагается вызов add() в хронологическом порядке
     (публикации отсортированы по published_at) — это важно для корректной
-    работы time_window и для честной online-семантики."""
+    работы time_window и для честной online-семантики.
+
+    ПРАВКА #3 (в дополнение к leader-follower): после каждой новости
+    выполняются две проверки-коррекции, отсутствовавшие в чисто greedy
+    версии:
+      - _try_merge_cluster — не сблизился ли центроид кластера с другим
+        активным кластером настолько, что их пора объединить;
+      - _try_split_cluster — не перестал ли какой-то участник кластера
+        (обычно попавший туда через "серую зону" entity-overlap) быть
+        похож на актуальный центроид; если да — он "выселяется" и получает
+        шанс пристроиться в более подходящий кластер или образовать новый.
+
+    Поскольку слияние может "переименовать" event_id (один из двух id
+    поглощается), а разделение может "переселить" уже виденную новость в
+    другой кластер, добавлены:
+      - resolve_event_id() — разрешает id, поглощённый слиянием, в актуальный;
+      - pop_reassignments() — отдаёт и очищает список news_id, чьё событие
+        изменилось задним числом (нужно потребителю API/оценки, чтобы
+        обновить свои записи).
+    """
 
     def __init__(self, thresholds: ClusteringThresholds | None = None):
         self.thresholds = thresholds or ClusteringThresholds()
         self._clusters: dict[str, _Cluster] = {}
+        self._event_id_redirects: dict[str, str] = {}
+        self._reassignments: dict[str, str] = {}
 
     # -- публичный API ----------------------------------------------------
 
@@ -139,6 +267,10 @@ class OnlineEventClusterer:
         published_at: datetime,
     ) -> tuple[str, float, str, bool, str | None]:
         """Возвращает (event_id, score, score_bucket, is_duplicate, duplicate_of).
+
+        event_id — актуальный на момент возврата идентификатор события
+        (уже разрешённый через resolve_event_id, если он оказался вовлечён
+        в слияние в рамках этого же вызова).
 
         is_duplicate=True означает, что новость почти наверняка — републикация/
         дубль конкретной уже виденной новости (а не просто "то же событие",
@@ -165,29 +297,59 @@ class OnlineEventClusterer:
                 duplicate_of = dup_news_id
 
             best_cluster.update(
-                embedding, news_id, source, headline, news_entities,
-                published_at, best_sim,
+                embedding, news_id, source, headline, news_entities, published_at,
             )
-            event_id = best_cluster.event_id
+            touched_event_id = best_cluster.event_id
             score = best_sim
         else:
-            event_id, score = self._create_cluster(
+            touched_event_id, score = self._create_cluster(
                 embedding, news_id, source, headline, news_entities, published_at
             )
 
-        return event_id, float(score), self._bucket(score), is_duplicate, duplicate_of
+        # ПРАВКА #3: пост-обработка — даём себе шанс исправить структуру
+        # кластеров, а не только принимать текущее решение необратимо.
+        touched_event_id = self._try_merge_cluster(
+            self._clusters[touched_event_id], published_at
+        )
+        self._try_split_cluster(self._clusters[touched_event_id], published_at)
+
+        return (
+            self.resolve_event_id(touched_event_id),
+            float(score),
+            self._bucket(score),
+            is_duplicate,
+            duplicate_of,
+        )
+
+    def resolve_event_id(self, event_id: str) -> str:
+        """Разрешает id, который мог быть поглощён слиянием, в актуальный
+        (следует цепочке редиректов, если слияний было несколько подряд)."""
+        seen: set[str] = set()
+        while event_id in self._event_id_redirects and event_id not in seen:
+            seen.add(event_id)
+            event_id = self._event_id_redirects[event_id]
+        return event_id
+
+    def pop_reassignments(self) -> dict[str, str]:
+        """Отдаёт и очищает список news_id, чьё событие изменилось задним
+        числом (после merge/split) с момента последнего вызова. Сервис/
+        evaluate.py должны периодически забирать это, чтобы держать свои
+        внешние записи (news_id -> event_id) в актуальном состоянии."""
+        out = dict(self._reassignments)
+        self._reassignments.clear()
+        return out
 
     def representative_headline(self, event_id: str) -> str:
-        return self._clusters[event_id].representative_headline
+        return self._clusters[self.resolve_event_id(event_id)].representative_headline
 
     def get_timeline(self, event_id: str) -> list[dict]:
         """Хронология публикаций внутри события — основа "динамики события"
         (доп. требование задания: "строить динамику события по времени и
         источникам")."""
-        return self._clusters[event_id].timeline()
+        return self._clusters[self.resolve_event_id(event_id)].timeline()
 
     def get_sources_timeline(self, event_id: str) -> dict[str, list[datetime]]:
-        return self._clusters[event_id].sources_timeline()
+        return self._clusters[self.resolve_event_id(event_id)].sources_timeline()
 
     def get_state(self) -> list[_Cluster]:
         return list(self._clusters.values())
@@ -234,12 +396,8 @@ class OnlineEventClusterer:
         published_at: datetime,
     ) -> tuple[str, float]:
         event_id = f"evt_{uuid.uuid4().hex[:10]}"
-        cluster = _Cluster(
-            event_id=event_id,
-            centroid=embedding.copy(),
-            size=0,
-        )
-        cluster.update(embedding, news_id, source, headline, entities, published_at, 1.0)
+        cluster = _Cluster(event_id=event_id, centroid=embedding.copy(), size=0)
+        cluster.update(embedding, news_id, source, headline, entities, published_at)
         self._clusters[event_id] = cluster
         # score для новой новости = уверенность, что это НОВОЕ событие;
         # для единообразия возвращаем 1.0 (сама с собой), а в API это будет
@@ -253,3 +411,87 @@ class OnlineEventClusterer:
         if score >= t.t_low:
             return "medium"
         return "low"
+
+    # -- ПРАВКА #3: объединение и разделение --------------------------------
+
+    def _try_merge_cluster(self, cluster: _Cluster, now: datetime) -> str:
+        """После апдейта проверяет, не сблизился ли центроид кластера с
+        каким-то ДРУГИМ активным кластером настолько, что их пора объединить.
+        Это то самое "объединение ранее созданных кластеров", которого не
+        хватало в чисто greedy-версии: там кластеры, once created, никогда
+        больше не пересматривались.
+
+        Делает не более одного слияния за вызов (с наиболее похожим другим
+        кластером) — без транзитивного замыкания по цепочке; при устойчивом
+        дрейфе центроидов последующие вызовы add() доведут слияние само.
+
+        Возвращает event_id кластера-результата (после возможного слияния —
+        это может быть event_id другого кластера, если он стал "выжившим")."""
+        others = [c for c in self._active_clusters(now) if c.event_id != cluster.event_id]
+        if not others:
+            return cluster.event_id
+
+        sims = np.array([float(np.dot(cluster.centroid, o.centroid)) for o in others])
+        idx = int(np.argmax(sims))
+        if sims[idx] < self.thresholds.merge_threshold:
+            return cluster.event_id
+
+        other = others[idx]
+        # каноническим оставляем event_id более раннего события — стабильнее
+        # для внешних потребителей, которые могли его уже где-то запомнить
+        if (
+            other.first_seen is not None
+            and cluster.first_seen is not None
+            and other.first_seen < cluster.first_seen
+        ):
+            survivor, absorbed = other, cluster
+        else:
+            survivor, absorbed = cluster, other
+
+        absorbed_news_ids = list(absorbed.news_ids)  # снимок до слияния
+        survivor.merge_from(absorbed)
+        del self._clusters[absorbed.event_id]
+        self._event_id_redirects[absorbed.event_id] = survivor.event_id
+        for nid in absorbed_news_ids:
+            self._reassignments[nid] = survivor.event_id
+
+        return survivor.event_id
+
+    def _try_split_cluster(self, cluster: _Cluster, now: datetime) -> None:
+        """Проверяет, не "утянула" ли за собой последняя склейка (особенно
+        через "серую зону" entity-overlap) участника, который на самом деле
+        уже не похож на итоговый (сместившийся) центроид кластера — и если
+        да, "выселяет" его и пытается пристроить в более подходящий кластер
+        или заводит для него новый. Это механизм разделения ошибочно
+        склеенного кластера, отсутствовавший в чисто greedy-версии.
+
+        Выселяет не более одного (самого несхожего) участника за вызов —
+        чтобы не превратить один пограничный случай в каскад пересборок.
+        Не трогает кластеры размером ≤ 2 (эвикшен в них вырождается в
+        "переименование", а не в содержательное разделение)."""
+        if cluster.size <= 2:
+            return
+
+        sims = cluster.member_similarities()
+        if sims.size == 0:
+            return
+        worst_idx = int(np.argmin(sims))
+        if sims[worst_idx] >= self.thresholds.t_low:
+            return  # все участники всё ещё приемлемо похожи на центроид
+
+        published_at, source, news_id, headline = cluster.history[worst_idx]
+        embedding = cluster._member_embeddings[worst_idx]
+
+        _, embedding, entities, _ = cluster.remove_member(worst_idx)
+
+        other_active = [c for c in self._active_clusters(now) if c.event_id != cluster.event_id]
+        best_other, best_sim = self._best_match(embedding, other_active)
+        if best_other is not None and self._should_merge(best_sim, best_other, entities):
+            best_other.update(embedding, news_id, source, headline, entities, published_at)
+            new_home = best_other.event_id
+        else:
+            new_home, _ = self._create_cluster(
+                embedding, news_id, source, headline, entities, published_at
+            )
+
+        self._reassignments[news_id] = self.resolve_event_id(new_home)
